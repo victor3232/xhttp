@@ -40,11 +40,22 @@ done
 sed -i '\|iptables -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300|d' /etc/rc.local 2>/dev/null || true
 sed -i '\|-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5300|d' /etc/iptables/rules.v4 /etc/iptables.up.rules 2>/dev/null || true
 
-# 2. Unduh bundle slowdns jika belum ada
+# 2. Selalu ambil bundle slowdns terbaru dari repo.
+# Arsip lama di /root hanya dipakai kalau unduhan gagal, supaya VPS yang
+# di-update tidak diam-diam kembali ke binary versi lama.
 ARCHIVE="/root/slowdns-linux-amd64.tar.gz"
-if [ ! -s "$ARCHIVE" ]; then
-    wget -4 -q --timeout=30 -O "$ARCHIVE" "${REPO}limit/slowdns-linux-amd64.tar.gz" || \
-    curl -4 -fsSL --max-time 30 -o "$ARCHIVE" "${REPO}limit/slowdns-linux-amd64.tar.gz" || true
+NEW_ARCHIVE="$(mktemp /tmp/slowdns-bundle.XXXXXX.tar.gz)"
+if wget -4 -q --timeout=30 -O "$NEW_ARCHIVE" "${REPO}limit/slowdns-linux-amd64.tar.gz" || \
+   curl -4 -fsSL --max-time 30 -o "$NEW_ARCHIVE" "${REPO}limit/slowdns-linux-amd64.tar.gz"; then
+    if tar -xzOf "$NEW_ARCHIVE" slowdns >/dev/null 2>&1; then
+        mv -f "$NEW_ARCHIVE" "$ARCHIVE"
+    else
+        echo "Peringatan: bundle slowdns tidak valid, memakai arsip lama."
+        rm -f "$NEW_ARCHIVE"
+    fi
+else
+    echo "Peringatan: gagal mengunduh bundle slowdns, memakai arsip lama jika ada."
+    rm -f "$NEW_ARCHIVE"
 fi
 
 if [ ! -s "$ARCHIVE" ]; then
