@@ -783,6 +783,25 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "kyt-node/" + VERSION
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        # TLS handshake per koneksi, di thread masing-masing.
+        # Jangan wrap listening socket: satu client lambat bisa membuat
+        # seluruh agent hang dan semua request baru timeout.
+        ctx = getattr(self.server, "ssl_context", None)
+        if ctx is not None:
+            try:
+                self.request.settimeout(15)
+                self.request = ctx.wrap_socket(self.request, server_side=True)
+                self.request.settimeout(None)
+            except Exception as exc:
+                logging.warning("TLS handshake gagal dari %s: %s", self.client_address[0], exc)
+                try:
+                    self.request.close()
+                except Exception:
+                    pass
+                raise
+        super().setup()
+
     def log_message(self, fmt, *args):
         logging.info("%s %s", self.client_address[0], fmt % args)
 
@@ -994,7 +1013,7 @@ def main() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(CERT, KEY)
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    httpd.ssl_context = ctx
     logging.info("kyt-node-agent %s node=%s bind=%s:%s api_key=%s",
                  VERSION, NODE, bind, port, API_KEY or "legacy")
     try:

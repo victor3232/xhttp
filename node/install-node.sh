@@ -98,8 +98,44 @@ TimeoutStopSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
+
+cat > /usr/local/sbin/kyt-node-watchdog.sh <<EOF
+#!/bin/bash
+set -u
+if ! /usr/bin/curl -skS -m 8 https://127.0.0.1:${PORT}/v1/ping >/dev/null 2>&1; then
+  /usr/bin/logger -t kyt-node-watchdog "agent ping gagal; restart kyt-node-agent"
+  /bin/systemctl restart kyt-node-agent
+fi
+EOF
+chmod 755 /usr/local/sbin/kyt-node-watchdog.sh
+
+cat > /etc/systemd/system/kyt-node-watchdog.service <<'EOF'
+[Unit]
+Description=KYT Node Agent Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kyt-node-watchdog.sh
+EOF
+
+cat > /etc/systemd/system/kyt-node-watchdog.timer <<'EOF'
+[Unit]
+Description=Cek KYT Node Agent tiap 2 menit
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl daemon-reload
 systemctl enable kyt-node-agent >/dev/null 2>&1
+systemctl enable --now kyt-node-watchdog.timer >/dev/null 2>&1 || true
 
 if [ -n "$MASTER_IP" ]; then
     echo "[5/6] Mengatur firewall (hanya IP master $MASTER_IP)..."
