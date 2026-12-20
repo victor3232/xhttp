@@ -4,6 +4,7 @@
 #  Tidak memasang website panel dan tidak mengubah akun VPN.
 #  Pemakaian:
 #    bash install-node.sh --domain node.domain.com --code id-1 --port 8787
+#    bash install-node.sh --ensure     # self-heal setelah restore/pindah VPS
 #  IP master bersifat opsional. Tanpa --master-ip, agent tetap aman
 #  karena memakai API Key + HMAC dan tidak bergantung pada IP web utama.
 # ============================================================
@@ -16,6 +17,7 @@ PORT="${KYT_NODE_PORT:-8787}"
 MAX_SLOTS="${KYT_NODE_MAX_SLOTS:-50}"
 REPO="victor3232/xhttp"
 
+ENSURE_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --master-ip) MASTER_IP="${2:-}"; shift 2 ;;
@@ -23,16 +25,37 @@ while [ $# -gt 0 ]; do
         --code) CODE="${2:-}"; shift 2 ;;
         --port) PORT="${2:-}"; shift 2 ;;
         --max-slots) MAX_SLOTS="${2:-}"; shift 2 ;;
+        --ensure) ENSURE_ONLY=1; shift; ENSURE_ARGS=("$@"); break ;;
         -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "Argumen tidak dikenal: $1" >&2; exit 64 ;;
     esac
 done
+
+ENSURE_ONLY="${ENSURE_ONLY:-0}"
 
 [ "$(id -u)" -eq 0 ] || { echo "Jalankan sebagai root." >&2; exit 1; }
 [ -r /etc/os-release ] || { echo "OS tidak dikenali." >&2; exit 1; }
 . /etc/os-release
 case "${ID:-}" in debian|ubuntu) ;; *) echo "Hanya Debian/Ubuntu." >&2; exit 1 ;; esac
 [ "$(uname -m)" = "x86_64" ] || { echo "Hanya x86_64." >&2; exit 1; }
+
+# ------------------------------------------------------------
+# Mode --ensure: jangan buat credential baru, cukup pastikan
+# agent yang sudah ada hidup lagi (dipakai setelah restore).
+# ------------------------------------------------------------
+if [ "$ENSURE_ONLY" = "1" ]; then
+    if [ ! -x /usr/local/sbin/kyt-node-ensure ]; then
+        echo "Memasang skrip kyt-node-ensure..."
+        curl -4 -fsSL --max-time 60 -o /usr/local/sbin/kyt-node-ensure \
+            "https://raw.githubusercontent.com/${REPO}/main/node/kyt-node-ensure.sh" || {
+            echo "Gagal mengunduh kyt-node-ensure dari repo." >&2; exit 1; }
+        chmod 755 /usr/local/sbin/kyt-node-ensure
+    fi
+    if [ "${#ENSURE_ARGS[@]}" -gt 0 ]; then
+        exec /usr/local/sbin/kyt-node-ensure "${ENSURE_ARGS[@]}"
+    fi
+    exec /usr/local/sbin/kyt-node-ensure
+fi
 
 if [ -z "$DOMAIN" ]; then read -r -p "Domain node (harus mengarah ke VPS ini): " DOMAIN; fi
 if [ -z "$CODE" ]; then read -r -p "Kode node (contoh id-1): " CODE; fi
@@ -64,6 +87,14 @@ curl -fsSL --max-time 60 -o /usr/local/sbin/kyt-node-agent "$URL" || {
     echo "Gagal mengunduh agent dari repo." >&2; exit 1; }
 chmod 755 /usr/local/sbin/kyt-node-agent
 python3 -m py_compile /usr/local/sbin/kyt-node-agent || { echo "Agent tidak valid." >&2; exit 1; }
+
+# Skrip self-heal: dipakai setelah restore / pindah VPS.
+if curl -4 -fsSL --max-time 60 -o /usr/local/sbin/kyt-node-ensure \
+    "https://raw.githubusercontent.com/${REPO}/main/node/kyt-node-ensure.sh"; then
+    chmod 755 /usr/local/sbin/kyt-node-ensure
+else
+    echo "Peringatan: kyt-node-ensure gagal diunduh (fitur self-heal tidak tersedia)." >&2
+fi
 
 echo "[3/6] Membuat credential unik..."
 API_KEY="${CODE}-$(openssl rand -hex 8)"
@@ -177,7 +208,9 @@ dom=d.get("domain") or ""
 if not dom:
     try: dom=open("/etc/xray/domain").read().strip()
     except Exception: dom="<domain>"
-print("url       : https://%s:%s" % (dom, d.get("port")))
+port=d.get("port") or 8787
+print("url web   : https://%s/tp-node" % dom)
+print("port agent: %s (localhost saja)" % port)
 print("api_key   :",d.get("api_key"))
 print("secret    :", "tersimpan (tidak ditampilkan)")
 print("allow_ips :", ",".join(d.get("allow_ips") or []))
@@ -213,7 +246,11 @@ PY
     chmod 600 "$CONF"; systemctl restart kyt-node-agent
     echo "Credential aktif kembali."
     ;;
-  *) echo "usage: kyt-node {show|rotate|revoke|enable}" >&2; exit 64 ;;
+  ensure)
+    shift || true
+    exec /usr/local/sbin/kyt-node-ensure "$@"
+    ;;
+  *) echo "usage: kyt-node {show|rotate|revoke|enable|ensure}" >&2; exit 64 ;;
 esac
 CLI
 chmod 755 /usr/local/sbin/kyt-node
@@ -232,5 +269,13 @@ cat <<EOF
  Simpan Secret ini, hanya ditampilkan sekali.
  Di VPS utama: Admin -> Multi-Server -> Add Server.
  Perintah node: kyt-node show|rotate|revoke|enable
+ Cek kesehatan: kyt-node-ensure
 ============================================================
 EOF
+
+# Pastikan semua benar-benar siap (idempoten, aman diulang).
+if [ -x /usr/local/sbin/kyt-node-ensure ]; then
+    echo
+    /usr/local/sbin/kyt-node-ensure --no-public --quiet || \
+        echo "Peringatan: kyt-node-ensure menemukan masalah, jalankan 'kyt-node-ensure' untuk detail." >&2
+fi

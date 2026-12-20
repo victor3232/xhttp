@@ -47,11 +47,12 @@ echo -e " $(sopt2 23 "LIMIT SPEED")$(sopt2 24 "SLOWDNS ON/OFF")"
 echo -e " $(sopt2 25 "TIMER MULLOG")$(sopt2 26 "SETTING WEBSITE")"
 echo -e " $(sopt2 27 "TRIAL MANAGER")$(sopt2 28 "ADD SERVER")"
 echo -e " $(sopt2 29 "SET VPS UTAMA")$(sopt2 30 "GANTI MODE UI")"
+echo -e " $(sopt2 31 "CEK / FIX NODE AGENT")"
 sline
 echo -e " $(sopt2 0 "Back To Menu")"
 sline
 printf '\n'
-printf ' %sSelect From Options %s[1-30 / 0]%s : %s' "$SN" "$SB" "$SN" "$SR"
+printf ' %sSelect From Options %s[1-31 / 0]%s : %s' "$SN" "$SB" "$SN" "$SR"
 read -r menu
 case $menu in
 1) clear ;
@@ -143,6 +144,18 @@ case $menu in
    ;;
 30) clear ;
    ganti-ui
+   ;;
+31) clear ;
+   _ens=/usr/local/sbin/kyt-node-ensure
+   if [ ! -x "$_ens" ]; then
+       wget -4 -q -O "$_ens" "${UPDATE}node/kyt-node-ensure.sh" && chmod +x "$_ens"
+   fi
+   if [ -x "$_ens" ]; then
+       "$_ens"
+   else
+       echo -e "${RED}Gagal mengunduh kyt-node-ensure. Cek koneksi VPS.${NC}"
+   fi
+   read -n 1 -s -r -p " Tekan Enter untuk kembali..." _
    ;;
 0) clear ;
    menu

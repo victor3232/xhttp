@@ -138,8 +138,14 @@ BERKAS="
 /etc/kyt-web-node.key
 /etc/kyt-node
 /etc/systemd/system/kyt-node-agent.service
+/etc/systemd/system/multi-user.target.wants/kyt-node-agent.service
 /usr/local/sbin/kyt-node-agent
 /usr/local/sbin/kyt-node
+/usr/local/sbin/kyt-node-ensure
+/usr/local/sbin/kyt-node-watchdog.sh
+/etc/systemd/system/kyt-node-watchdog.service
+/etc/systemd/system/kyt-node-watchdog.timer
+/etc/iptables/rules.v4
 /usr/local/sbin/setting-web
 /etc/bot/.bot.db
 /usr/bin/kyt/gomerch_token.json
@@ -175,6 +181,7 @@ FOLDER="
 /opt/kyt-web
 /etc/ssl/kyt-web
 /etc/letsencrypt
+/var/lib/kyt-node
 "
 
 echo -e " ${CYAN}[1/4]${NC} Mengumpulkan data akun..."

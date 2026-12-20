@@ -474,8 +474,13 @@ if [ -d "$AKAR/etc" ]; then
     [ -f "$AKAR/etc/kyt-web-node.key" ] && salin "$AKAR/etc/kyt-web-node.key" "/etc/kyt-web-node.key"
     [ -d "$AKAR/etc/kyt-node" ] && salin "$AKAR/etc/kyt-node" "/etc/kyt-node"
     [ -f "$AKAR/etc/systemd/system/kyt-node-agent.service" ] && salin "$AKAR/etc/systemd/system/kyt-node-agent.service" "/etc/systemd/system/kyt-node-agent.service"
+    [ -f "$AKAR/etc/systemd/system/kyt-node-watchdog.service" ] && salin "$AKAR/etc/systemd/system/kyt-node-watchdog.service" "/etc/systemd/system/kyt-node-watchdog.service"
+    [ -f "$AKAR/etc/systemd/system/kyt-node-watchdog.timer" ] && salin "$AKAR/etc/systemd/system/kyt-node-watchdog.timer" "/etc/systemd/system/kyt-node-watchdog.timer"
     [ -f "$AKAR/usr/local/sbin/kyt-node-agent" ] && salin "$AKAR/usr/local/sbin/kyt-node-agent" "/usr/local/sbin/kyt-node-agent"
     [ -f "$AKAR/usr/local/sbin/kyt-node" ] && salin "$AKAR/usr/local/sbin/kyt-node" "/usr/local/sbin/kyt-node"
+    [ -f "$AKAR/usr/local/sbin/kyt-node-ensure" ] && salin "$AKAR/usr/local/sbin/kyt-node-ensure" "/usr/local/sbin/kyt-node-ensure"
+    [ -f "$AKAR/usr/local/sbin/kyt-node-watchdog.sh" ] && salin "$AKAR/usr/local/sbin/kyt-node-watchdog.sh" "/usr/local/sbin/kyt-node-watchdog.sh"
+    [ -d "$AKAR/var/lib/kyt-node" ] && salin "$AKAR/var/lib/kyt-node" "/var/lib/kyt-node"
     [ -f "$AKAR/usr/local/sbin/setting-web" ] && salin "$AKAR/usr/local/sbin/setting-web" "/usr/local/sbin/setting-web"
     [ -f "$AKAR/etc/bot/.bot.db" ] && salin "$AKAR/etc/bot/.bot.db" "/etc/bot/.bot.db"
     [ -f "$AKAR/usr/bin/kyt/gomerch_token.json" ] && salin "$AKAR/usr/bin/kyt/gomerch_token.json" "/usr/bin/kyt/gomerch_token.json"
@@ -582,7 +587,8 @@ for f in /usr/local/sbin/jeda-mullog /usr/local/sbin/setting-jeda /usr/local/sbi
          /usr/local/sbin/dns /usr/local/sbin/backup /usr/local/sbin/restore \
          /usr/local/sbin/trial /usr/local/sbin/kyt-trial /usr/local/sbin/kyt-trial-expire \
          /usr/local/sbin/trial-install.sh \
-         /usr/local/sbin/kyt-node-agent /usr/local/sbin/kyt-node; do
+         /usr/local/sbin/kyt-node-agent /usr/local/sbin/kyt-node \
+         /usr/local/sbin/kyt-node-ensure /usr/local/sbin/kyt-node-watchdog.sh; do
     [ -f "$f" ] && chmod 755 "$f" 2>/dev/null
 done
 [ -d /etc/kyt-node ] && chmod 700 /etc/kyt-node 2>/dev/null
@@ -631,7 +637,9 @@ for f in /etc/systemd/system/jeda-mullog.service /etc/systemd/system/vmip.servic
          /etc/systemd/system/limitssh.service /etc/systemd/system/kyt-web.service \
          /etc/systemd/system/kyt-trial-expire.service /etc/systemd/system/ssip.service \
          /etc/systemd/system/slowdns.service /etc/systemd/system/slowdns-router.service \
-         /etc/systemd/system/kyt.service /etc/systemd/system/kyt-bot.service; do
+         /etc/systemd/system/kyt.service /etc/systemd/system/kyt-bot.service \
+         /etc/systemd/system/kyt-node-agent.service \
+         /etc/systemd/system/kyt-node-watchdog.service; do
     [ -f "$f" ] && chmod 644 "$f" 2>/dev/null
 done
 [ -f /etc/systemd/system/slowdns.service.d/rcvbuf.conf ] && chmod 644 /etc/systemd/system/slowdns.service.d/rcvbuf.conf 2>/dev/null
@@ -689,6 +697,22 @@ for svc in jeda-mullog limitssh vmip vlip trip ssip kyt-trial-expire kyt-web kyt
     systemctl list-unit-files --no-legend "${svc}.service" 2>/dev/null | grep -q . \
         && systemctl enable "$svc" >/dev/null 2>&1
 done
+
+# Watchdog agent node: kalau ada, hidupkan lagi setelah restore.
+systemctl list-unit-files --no-legend kyt-node-watchdog.timer 2>/dev/null | grep -q . \
+    && systemctl enable --now kyt-node-watchdog.timer >/dev/null 2>&1
+
+# Pastikan agent node benar-benar hidup & bisa dihubungi.
+# Unit/credential bisa hilang kalau file backup dibuat sebelum node dipasang,
+# atau kalau systemd belum reload. kyt-node-ensure aman dijalankan berulang.
+if [ -x /usr/local/sbin/kyt-node-ensure ]; then
+    echo -e " ${CYAN}[5/5]${NC} Memastikan agent node (Add Server) ..."
+    if /usr/local/sbin/kyt-node-ensure --no-public --quiet; then
+        echo -e "       -> ${GREEN}agent node sehat${NC}"
+    else
+        echo -e "       -> ${YELLOW}agent node perlu dicek: jalankan kyt-node-ensure${NC}"
+    fi
+fi
 
 # SlowDNS mengikuti mode yang tersimpan di backup. Router hanya hidup di AUTO.
 DNS_MODE=$(cat /etc/kyt-dns-mode 2>/dev/null || echo off)

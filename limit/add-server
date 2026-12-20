@@ -65,14 +65,35 @@ if not domain:
         domain = open("/etc/xray/domain").read().strip()
     except Exception:
         domain = "<domain>"
-print("  URL agent : https://%s:%s" % (domain, d.get("port") or 8787))
-print("  Node code : %s" % (d.get("node") or "-"))
-print("  API Key   : %s" % (d.get("api_key") or "-"))
-print("  Secret    : %s" % (d.get("secret") or "-"))
-print("  Revoked   : %s" % bool(d.get("revoked")))
+port = d.get("port") or 8787
+print("  URL untuk web : https://%s/tp-node" % domain)
+print("  Port agent    : %s (hanya dari localhost)" % port)
+print("  Node code     : %s" % (d.get("node") or "-"))
+print("  API Key       : %s" % (d.get("api_key") or "-"))
+print("  Secret        : %s" % (d.get("secret") or d.get("token") or "-"))
+print("  Revoked       : %s" % bool(d.get("revoked")))
 PY
     echo
+    echo -e "${CYAN}Cek / perbaiki agent sekarang? (disarankan setelah restore / pindah VPS)${NC}"
+    read -r -p "  Jalankan kyt-node-ensure? [Y/n]: " ENS
+    case "${ENS:-Y}" in
+        [yY]*)
+            if [ ! -x /usr/local/sbin/kyt-node-ensure ]; then
+                echo "  Mengunduh kyt-node-ensure..."
+                curl -4 -fsSL --max-time 60 -o /usr/local/sbin/kyt-node-ensure \
+                    "https://raw.githubusercontent.com/${REPO}/main/node/kyt-node-ensure.sh" \
+                    && chmod 755 /usr/local/sbin/kyt-node-ensure \
+                    || echo -e "  ${RED}Gagal mengunduh kyt-node-ensure.${NC}"
+            fi
+            if [ -x /usr/local/sbin/kyt-node-ensure ]; then
+                echo
+                /usr/local/sbin/kyt-node-ensure
+            fi
+            ;;
+    esac
+    echo
     echo -e "${YELLOW}Tempel ketiga nilai di atas ke web utama: Admin → Multi-Server → Add Server.${NC}"
+    echo -e "Pakai URL ${BOLD}https://domain/tp-node${NC} (port 443), bukan port agent langsung."
     echo -e "Ingin secret baru? Jalankan: ${BOLD}kyt-node rotate${NC}"
     echo "Setelah rotate, perbarui Secret lewat menu Koneksi Agent di web."
     pause
