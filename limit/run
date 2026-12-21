@@ -1,0 +1,186 @@
+#!/bin/bash
+# ============================================================
+#  CEK RUNNING SERVICE — dipanggil dari Utility → 1
+#  Menampilkan status ON/OFF semua service + alasan error.
+# ============================================================
+DF='\e[39m'
+Bold='\e[1m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BLUE='\033[0;34m'
+LIGHT='\033[0;37m'
+NC='\033[0m'
+clear
+
+domain=$(cat /etc/xray/domain 2>/dev/null | tr -d '\r\n')
+IPVPS=$(curl -4 -s --max-time 3 https://ipv4.icanhazip.com 2>/dev/null)
+[ -z "$IPVPS" ] && IPVPS=$(hostname -I 2>/dev/null | awk '{print $1}')
+osname=$(grep -w PRETTY_NAME /etc/os-release 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
+kernel=$(uname -r)
+
+PROBLEMS=()
+
+svc_state() {
+    local u
+    for u in "$@"; do
+        if [ "$(systemctl show -p ActiveState --value "$u" 2>/dev/null)" = "active" ]; then
+            echo ON
+            return 0
+        fi
+    done
+    echo OFF
+    return 1
+}
+
+unit_exists() {
+    local u
+    for u in "$@"; do
+        [ "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" = "loaded" ] && return 0
+    done
+    return 1
+}
+
+svc_err_detail() {
+    local unit="$1" result est j out
+    result=$(systemctl show -p Result --value "$unit" 2>/dev/null)
+    est=$(systemctl show -p ExecMainStatus --value "$unit" 2>/dev/null)
+    j=$(journalctl -u "$unit" -n 1 --no-pager -o cat 2>/dev/null | tail -1 | tr -d '\r')
+    out="Result=${result:-unknown}"
+    [ -n "$est" ] && [ "$est" != "0" ] && out="$out, exit=$est"
+    [ -n "$j" ] && out="$out — ${j:0:120}"
+    echo "$out"
+}
+
+fix_hint() {
+    case "$1" in
+        nginx)          echo "Utility → 31 FIX NGINX" ;;
+        haproxy)        echo "Utility → 20 FIX / RESTART HAPROXY" ;;
+        kyt-node-agent) echo "systemctl restart kyt-node-agent (cek: journalctl -u kyt-node-agent -n 30)" ;;
+        *)              echo "systemctl start $1  (atau Utility → 5 RESTART SERVICE)" ;;
+    esac
+}
+
+print_svc() {
+    local label="$1"; shift
+    local first="$1" st
+    if ! unit_exists "$@"; then
+        printf " ${BLUE}│${NC} %-34s ${BLUE}=${NC} ${LIGHT}TIDAK ADA${NC}\n" "$label"
+        return
+    fi
+    st=$(svc_state "$@")
+    if [ "$st" = "ON" ]; then
+        printf " ${BLUE}│${NC} %-34s ${BLUE}=${NC} ${GREEN}${Bold}ON${NC}\n" "$label"
+    else
+        printf " ${BLUE}│${NC} %-34s ${BLUE}=${NC} ${RED}${Bold}OFF${NC}  ${YELLOW}✘${NC}\n" "$label"
+        local reason
+        if [ "$first" = "nginx" ]; then
+            reason=$(nginx -t 2>&1 | grep -E "\[emerg\]|\[error\]" | tail -1 | sed 's/^nginx: //')
+            [ -z "$reason" ] && reason=$(svc_err_detail nginx)
+        elif [ "$first" = "xray" ] && command -v xray >/dev/null 2>&1; then
+            reason=$(xray -test -config /etc/xray/config.json 2>&1 | grep -iE "fail|error|invalid" | tail -1)
+            [ -z "$reason" ] && reason=$(svc_err_detail xray)
+        elif [ "$first" = "haproxy" ] && command -v haproxy >/dev/null 2>&1; then
+            reason=$(haproxy -c -f /etc/haproxy/haproxy.cfg 2>&1 | tail -1)
+            [ -z "$reason" ] && reason=$(svc_err_detail haproxy)
+        else
+            reason=$(svc_err_detail "$first")
+        fi
+        printf " ${BLUE}│${NC}    ${YELLOW}└ ${reason}${NC}\n"
+        printf " ${BLUE}│${NC}    ${YELLOW}└ fix: $(fix_hint "$first")${NC}\n"
+        PROBLEMS+=("$label ($first)")
+    fi
+}
+
+# ============================================================
+echo -e " ${BLUE}┌─────────────────────────────────────────────┐${NC}"
+echo -e " ${BLUE}│${NC}${Bold}             System Information              ${NC}${BLUE}│${NC}"
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+echo -e " ${BLUE}│${NC} Operating System ${BLUE}=${NC} ${YELLOW}${osname:-?}${NC}"
+echo -e " ${BLUE}│${NC} Kernel           ${BLUE}=${NC} ${YELLOW}${kernel:-?}${NC}"
+echo -e " ${BLUE}│${NC} IP Server        ${BLUE}=${NC} ${YELLOW}${IPVPS:-?}${NC}"
+echo -e " ${BLUE}│${NC} Domain           ${BLUE}=${NC} ${YELLOW}${domain:-?}${NC}"
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+echo -e " ${BLUE}┌─────────────────────────────────────────────┐${NC}"
+echo -e " ${BLUE}│${NC}${Bold}             Service Information             ${NC}${BLUE}│${NC}"
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+
+print_svc "SSH / TUN"             ssh
+print_svc "Dropbear"              dropbear
+print_svc "Xray (Vmess/Vless/Tr/SS)" xray
+print_svc "HAProxy"               haproxy
+print_svc "Nginx Webserver"       nginx
+print_svc "WS ePRO"               ws
+print_svc "WS SSH"                ws-ssh
+print_svc "SSH UDP (udp-custom)"  udp-custom
+print_svc "BadVPN 7100"           udp-mini-1
+print_svc "BadVPN 7200"           udp-mini-2
+print_svc "BadVPN 7300"           udp-mini-3
+print_svc "OpenVPN TCP"           openvpn-server@server-tcp
+print_svc "OpenVPN UDP"           openvpn-server@server-udp
+print_svc "L2TP"                  xl2tpd
+print_svc "Cron"                  cron
+print_svc "Iptables"              netfilter-persistent
+print_svc "RClocal"               rc-local
+print_svc "Node Agent (KYT)"      kyt-node-agent
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+
+# ============================================================
+echo -e " ${BLUE}┌─────────────────────────────────────────────┐${NC}"
+echo -e " ${BLUE}│${NC}${Bold}              Config Check                   ${NC}${BLUE}│${NC}"
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+
+# nginx
+if nginxt=$(nginx -t 2>&1); then
+    echo -e " ${BLUE}│${NC} nginx -t   ${BLUE}=${NC} ${GREEN}${Bold}VALID${NC}"
+else
+    ngerr=$(echo "$nginxt" | grep -E "\[emerg\]|\[error\]" | tail -1 | sed 's/^nginx: //')
+    echo -e " ${BLUE}│${NC} nginx -t   ${BLUE}=${NC} ${RED}${Bold}TIDAK VALID${NC}"
+    echo -e " ${BLUE}│${NC}    ${YELLOW}└ ${ngerr:-cek manual: nginx -t}${NC}"
+    echo -e " ${BLUE}│${NC}    ${YELLOW}└ fix: Utility → 31 FIX NGINX${NC}"
+    echo -e " ${BLUE}│${NC}    ${RED}nginx bisa mati setelah reboot kalau config tidak diperbaiki!${NC}"
+    PROBLEMS+=("Config nginx tidak valid")
+fi
+
+# xray
+if command -v xray >/dev/null 2>&1; then
+    if xray -test -config /etc/xray/config.json >/tmp/.cek-xray 2>&1; then
+        echo -e " ${BLUE}│${NC} xray -test ${BLUE}=${NC} ${GREEN}${Bold}VALID${NC}"
+    else
+        xerr=$(grep -iE "fail|error|invalid" /tmp/.cek-xray | tail -1)
+        echo -e " ${BLUE}│${NC} xray -test ${BLUE}=${NC} ${RED}${Bold}TIDAK VALID${NC}"
+        echo -e " ${BLUE}│${NC}    ${YELLOW}└ ${xerr:-cek manual: xray -test -config /etc/xray/config.json}${NC}"
+        PROBLEMS+=("Config xray tidak valid")
+    fi
+    rm -f /tmp/.cek-xray
+fi
+
+# haproxy
+if command -v haproxy >/dev/null 2>&1 && [ -f /etc/haproxy/haproxy.cfg ]; then
+    if haproxy -c -f /etc/haproxy/haproxy.cfg >/tmp/.cek-hap 2>&1; then
+        echo -e " ${BLUE}│${NC} haproxy -c ${BLUE}=${NC} ${GREEN}${Bold}VALID${NC}"
+    else
+        herr=$(tail -1 /tmp/.cek-hap)
+        echo -e " ${BLUE}│${NC} haproxy -c ${BLUE}=${NC} ${RED}${Bold}TIDAK VALID${NC}"
+        echo -e " ${BLUE}│${NC}    ${YELLOW}└ ${herr}${NC}"
+        PROBLEMS+=("Config haproxy tidak valid")
+    fi
+    rm -f /tmp/.cek-hap
+fi
+echo -e " ${BLUE}└─────────────────────────────────────────────┘${NC}"
+
+echo ""
+if [ "${#PROBLEMS[@]}" -eq 0 ]; then
+    echo -e " ${GREEN}${Bold}✓ Semua service ON dan config VALID.${NC}"
+else
+    echo -e " ${RED}${Bold}✘ Ada ${#PROBLEMS[@]} masalah terdeteksi:${NC}"
+    for p in "${PROBLEMS[@]}"; do
+        echo -e "   ${YELLOW}- ${p}${NC}"
+    done
+    echo -e " ${YELLOW}Perbaiki dulu sebelum reboot / restart VPS.${NC}"
+fi
+echo ""
+read -n 1 -s -r -p "Press any key to back on menu"
+echo
+menu

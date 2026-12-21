@@ -1,0 +1,265 @@
+#!/bin/bash
+# ============================================================
+#  FIX NGINX — Utility → 31
+#  - Backup config dulu
+#  - Cek nginx -t
+#  - Bersihkan location dobel (mis. /tp-node/ dobel)
+#  - Restore backup terakhir kalau masih invalid
+#  - Reload (kalau jalan) / start (kalau mati) hanya setelah valid
+# ============================================================
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+pause() {
+    echo
+    read -n 1 -s -r -p "Press any key to back on menu"
+    echo
+    menu
+}
+
+header() {
+    clear
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "                 ${BOLD}FIX NGINX${NC}"
+    echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo
+}
+
+validate() {
+    nginx -t >/tmp/.fixnginx-t 2>&1
+}
+
+dedupe_location() {
+    python3 - "$1" "$2" <<'PY'
+import re, sys
+
+path, loc = sys.argv[1], sys.argv[2]
+try:
+    lines = open(path).readlines()
+except Exception as exc:
+    print("ERR", exc)
+    sys.exit(1)
+
+def code_part(s):
+    return s.split('#', 1)[0]
+
+blocks = []
+depth = 0
+start = None
+for i, ln in enumerate(lines):
+    for ch in code_part(ln):
+        if ch == '{':
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0 and start is not None:
+                blocks.append((start, i))
+                start = None
+
+pat = re.compile(r'^\s*location\s+(?:[=~^*]+\s+)?' + re.escape(loc) + r'\s*\{')
+remove = set()
+for s, e in blocks:
+    starts = [i for i in range(s, e + 1) if pat.match(lines[i])]
+    if len(starts) <= 1:
+        continue
+    keep = starts[0]
+    # utamakan blok yang sudah punya penanda agent (kalau ada)
+    for st in starts:
+        prev = ''.join(lines[max(s, st - 3):st])
+        if 'TP-NODE-AGENT-BEGIN' in prev:
+            keep = st
+            break
+    for st in starts:
+        if st == keep:
+            continue
+        d = 0
+        end = st
+        for j in range(st, e + 1):
+            code = code_part(lines[j])
+            d += code.count('{') - code.count('}')
+            if d <= 0:
+                end = j
+                break
+        top = st
+        while top - 1 > s and lines[top - 1].strip().startswith('#'):
+            top -= 1
+        bot = end
+        if bot + 1 <= e and lines[bot + 1].strip() == '':
+            bot += 1
+        remove.update(range(top, bot + 1))
+
+if not remove:
+    print("NOCHANGE")
+    sys.exit(0)
+
+new = [ln for i, ln in enumerate(lines) if i not in remove]
+
+# khusus /tp-node/: pastikan blok tersisa dibungkus penanda agent
+if loc == '/tp-node/':
+    out = []
+    i = 0
+    n = len(new)
+    while i < n:
+        ln = new[i]
+        if pat.match(ln):
+            prev = ''.join(out[-3:])
+            indent = re.match(r'(\s*)', ln).group(1)
+            if 'TP-NODE-AGENT-BEGIN' not in prev:
+                if 'Toko Picung node agent' not in prev:
+                    out.append(f"{indent}# Toko Picung node agent: path khusus, tidak mengganggu tunnel.\n")
+                out.append(f"{indent}# TP-NODE-AGENT-BEGIN\n")
+                out.append(f"{indent}# Dikelola oleh agent-443.sh — jangan hapus penanda ini.\n")
+            d = 0
+            while i < n:
+                l = new[i]
+                out.append(l)
+                code = code_part(l)
+                d += code.count('{') - code.count('}')
+                i += 1
+                if d <= 0:
+                    break
+            if i >= n or 'TP-NODE-AGENT-END' not in new[i]:
+                out.append(f"{indent}# TP-NODE-AGENT-END\n")
+            continue
+        out.append(ln)
+        i += 1
+    new = out
+
+open(path, 'w').writelines(new)
+print("REMOVED")
+PY
+}
+
+header
+
+TS=$(date +%Y%m%d-%H%M%S)
+BACKUP="/root/nginx-backup-${TS}.tar.gz"
+echo -e "${CYAN}[1/5]${NC} Backup config nginx..."
+if tar -czf "$BACKUP" /etc/nginx/conf.d /etc/nginx/nginx.conf /etc/nginx/sites-enabled 2>/dev/null; then
+    echo -e "  ${GREEN}✓${NC} Backup: $BACKUP"
+else
+    echo -e "  ${YELLOW}!${NC} Backup sebagian gagal (lanjut saja)"
+fi
+echo
+
+echo -e "${CYAN}[2/5]${NC} Cek konfigurasi (nginx -t)..."
+if validate; then
+    echo -e "  ${GREEN}✓${NC} Config nginx sudah VALID"
+else
+    echo -e "  ${RED}✘${NC} Config nginx TIDAK valid:"
+    grep -E "\[emerg\]|\[error\]" /tmp/.fixnginx-t | tail -3 | sed 's/^/      /'
+
+    # --- coba bersihkan location dobel ---
+    echo
+    echo -e "${CYAN}[3/5]${NC} Mencoba bersihkan location dobel..."
+    for round in 1 2 3; do
+        validate && break
+        mapfile -t dups < <(grep -oE 'duplicate location "[^"]+" in [^: ]+:[0-9]+' /tmp/.fixnginx-t)
+        [ "${#dups[@]}" -eq 0 ] && break
+        for d in "${dups[@]}"; do
+            loc="${d#duplicate location \"}"
+            loc="${loc%%\" in *}"
+            file="${d#* in }"
+            file="${file%:*}"
+            [ -f "$file" ] || continue
+            res=$(dedupe_location "$file" "$loc")
+            if [ "$res" = "REMOVED" ]; then
+                echo -e "  ${GREEN}✓${NC} Hapus duplikat '${loc}' di ${file}"
+            fi
+        done
+    done
+
+    if validate; then
+        echo -e "  ${GREEN}✓${NC} Config jadi VALID setelah bersihkan duplikat"
+    else
+        # --- fallback: restore backup file config terakhir yang valid ---
+        echo
+        echo -e "${CYAN}[3/5]${NC} Masih invalid — coba restore backup config terakhir..."
+        mapfile -t badfiles < <(grep -oE 'in /[^: ]+:[0-9]+' /tmp/.fixnginx-t | sed 's/^in //; s/:[0-9]*$//' | sort -u)
+        restored=0
+        shopt -s nullglob
+        for file in "${badfiles[@]}"; do
+            [ -f "$file" ] || continue
+            cp -a "$file" "${file}.fixgagal-${TS}" 2>/dev/null
+            cands=$(ls -t "${file}".bak* "${file}".backup* 2>/dev/null)
+            for cand in $cands; do
+                cp -a "$cand" "$file"
+                if validate; then
+                    echo -e "  ${GREEN}✓${NC} Restore ${file} dari $(basename "$cand")"
+                    restored=1
+                    break
+                fi
+            done
+            if [ "$restored" -eq 0 ] && [ -f "${file}.fixgagal-${TS}" ]; then
+                cp -a "${file}.fixgagal-${TS}" "$file"
+            fi
+        done
+        shopt -u nullglob
+        if [ "$restored" -eq 0 ]; then
+            echo -e "  ${RED}✘${NC} Tidak ada backup valid yang bisa dipakai."
+            echo
+            echo -e "${YELLOW}Config masih rusak. Detail:${NC}"
+            grep -E "\[emerg\]|\[error\]" /tmp/.fixnginx-t | tail -3 | sed 's/^/      /'
+            echo
+            echo -e "${YELLOW}Backup sebelum fix: ${BACKUP}${NC}"
+            echo -e "${YELLOW}Nginx TIDAK di-restart supaya service yang masih jalan tidak mati.${NC}"
+            pause
+            exit 1
+        fi
+    fi
+fi
+echo
+
+echo -e "${CYAN}[4/5]${NC} Terapkan ke service nginx..."
+systemctl enable nginx >/dev/null 2>&1 || true
+if systemctl is-active --quiet nginx; then
+    if systemctl reload nginx 2>/dev/null; then
+        echo -e "  ${GREEN}✓${NC} nginx di-reload (tanpa mematikan koneksi yang jalan)"
+    else
+        echo -e "  ${RED}✘${NC} reload gagal, mencoba start..."
+        systemctl start nginx
+    fi
+else
+    if systemctl start nginx 2>/dev/null; then
+        echo -e "  ${GREEN}✓${NC} nginx di-start"
+    fi
+fi
+sleep 1
+
+echo
+echo -e "${CYAN}[5/5]${NC} Verifikasi..."
+if systemctl is-active --quiet nginx; then
+    echo -e "  ${GREEN}✓${NC} nginx AKTIF (running)"
+    if validate; then
+        echo -e "  ${GREEN}✓${NC} nginx -t VALID"
+    fi
+    echo -e "  ${GREEN}✓${NC} Listening:"
+    ss -tlnp 2>/dev/null | grep -E "nginx" | awk '{print "      "$4}' | sort -u | head -8
+    DOM=$(cat /etc/xray/domain 2>/dev/null | tr -d '\r\n')
+    if [ -n "$DOM" ]; then
+        code=$(curl -s -o /dev/null -w '%{http_code}' --http1.1 --max-time 6 \
+            --resolve "${DOM}:443:127.0.0.1" "https://${DOM}/vmess-hu" \
+            -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' 2>/dev/null)
+        if [ "$code" = "101" ]; then
+            echo -e "  ${GREEN}✓${NC} Tes tunnel vmess via 443 = 101 (OK)"
+        else
+            echo -e "  ${YELLOW}!${NC} Tes tunnel vmess via 443 = ${code:-timeout} (cek xray/haproxy)"
+        fi
+    fi
+    echo
+    echo -e "${GREEN}${BOLD}✓ FIX NGINX SELESAI.${NC}"
+else
+    echo -e "  ${RED}✘${NC} nginx GAGAL start. Detail:"
+    systemctl status nginx --no-pager -l 2>&1 | tail -10 | sed 's/^/      /'
+    echo
+    echo -e "${YELLOW}Backup sebelum fix: ${BACKUP}${NC}"
+fi
+rm -f /tmp/.fixnginx-t
+pause

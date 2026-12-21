@@ -47,11 +47,12 @@ echo -e " $(sopt2 23 "LIMIT SPEED")$(sopt2 24 "SLOWDNS ON/OFF")"
 echo -e " $(sopt2 25 "TIMER MULLOG")$(sopt2 26 "SETTING WEBSITE")"
 echo -e " $(sopt2 27 "TRIAL MANAGER")$(sopt2 28 "ADD SERVER")"
 echo -e " $(sopt2 29 "SET VPS UTAMA")$(sopt2 30 "GANTI MODE UI")"
+echo -e " $(sopt2 31 "FIX NGINX")"
 sline
 echo -e " $(sopt2 0 "Back To Menu")"
 sline
 printf '\n'
-printf ' %sSelect From Options %s[1-30 / 0]%s : %s' "$SN" "$SB" "$SN" "$SR"
+printf ' %sSelect From Options %s[1-31 / 0]%s : %s' "$SN" "$SB" "$SN" "$SR"
 read -r menu
 case $menu in
 1) clear ;
@@ -143,6 +144,9 @@ case $menu in
    ;;
 30) clear ;
    ganti-ui
+   ;;
+31) clear ;
+   fix-nginx
    ;;
 0) clear ;
    menu
