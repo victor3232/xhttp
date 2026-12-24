@@ -57,7 +57,23 @@ DOMAIN_RULES = [
     ("TikTok", (
         "tiktok.com", "tiktokcdn.com", "tiktokv.com", "tiktokcdn-us.com",
         "musical.ly", "byteoversea.com", "ibytedtos.com", "tiktokshop.com",
-        "ttwstatic.com",
+        "ttwstatic.com", "snssdk.com", "muscdn.com", "pstatp.com",
+        "byteimg.com",
+    )),
+    ("CapCut", (
+        "capcut.com", "capcutapi.com", "capcut.cn", "capcutapp.com",
+    )),
+    ("Samsung Cloud", (
+        "samsungcloud.com", "samsungcloud.net",
+    )),
+    ("Iklan/Analytics", (
+        "applovin.com", "applvn.com", "moloco.com", "pangle.io",
+        "mixpanel.com", "adjust.com", "appsflyer.com", "branch.io",
+        "onesignal.com", "amplitude.com", "unityads.com",
+        "ironsrc.com", "vungle.com", "inmobi.com", "chartboost.com",
+        "adcolony.com", "tapjoy.com", "app-measurement.com",
+        "google-analytics.com", "googletagmanager.com", "crashlytics.com",
+        "samsungads.com", "scorecardresearch.com", "doubleverify.com",
     )),
     ("Twitter/X", (
         "twitter.com", "x.com", "twimg.com", "t.co",
@@ -121,6 +137,7 @@ NOISE_SERVICES = {
     "Google Ads",
     "Google API",
     "Google Service",
+    "Iklan/Analytics",
     "Akamai CDN",
     "Cloudflare",
     "Amazon/AWS",
@@ -697,10 +714,19 @@ def main():
     # agregasi
     summary = defaultdict(lambda: {"count": 0, "key": "", "fmt": "", "host": ""})
     detail = defaultdict(lambda: {"count": 0, "key": "", "fmt": ""})
+    noise_summary = defaultdict(lambda: {"count": 0, "key": "", "fmt": "", "host": ""})
 
     for user, src, ts, host, port in records:
         svc, disp = classify(host, port, ip_labels)
         if not args.show_noise and svc in NOISE_SERVICES:
+            key = ts.strftime("%Y%m%d%H%M%S")
+            fmt = ts.strftime("%H:%M:%S")
+            ns = noise_summary[(user, src, svc)]
+            ns["count"] += 1
+            if key > ns["key"]:
+                ns["key"] = key
+                ns["fmt"] = fmt
+                ns["host"] = disp
             continue
         key = ts.strftime("%Y%m%d%H%M%S")
         fmt = ts.strftime("%H:%M:%S")
@@ -729,6 +755,15 @@ def main():
     by_ip = defaultdict(list)
     for (user, ip, svc, host), d in detail.items():
         by_ip[(user, ip)].append((svc, host, d))
+
+    # ringkasan trafik sistem/noise per user+IP (supaya tidak terlihat stuck)
+    for (user, ip, svc), ns in sorted(
+        noise_summary.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], -kv[1]["count"], -int(kv[1]["key"] or 0)),
+    ):
+        out_lines.append("\t".join([
+            "N", user, ip, svc, str(ns["count"]), ns["fmt"], ns["key"], ns["host"],
+        ]))
 
     for (user, ip) in sorted(by_ip):
         items = sorted(
