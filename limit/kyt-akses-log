@@ -116,10 +116,62 @@ STATIC_IP_RULES = [
 NOISE_SERVICES = {
     "Google (Push)",
     "Google DNS",
+    "Google Static/CDN",
+    "Google CDN",
+    "Google Ads",
+    "Google API",
+    "Google Service",
     "Akamai CDN",
     "Cloudflare",
     "Amazon/AWS",
 }
+
+# ---- deteksi situs 18+ / dewasa berdasarkan domain (SNI) ----
+ADULT_SUFFIXES = (
+    "pornhub.com", "phncdn.com", "xvideos.com", "xvideos-cdn.com",
+    "xnxx.com", "xnxx-cdn.com", "xhamster.com", "xhamster.desi",
+    "xhcdn.com", "xhwebsite.com", "ahcdn.com",
+    "redtube.com", "redtubefiles.com", "youporn.com", "youporngay.com",
+    "tube8.com", "spankbang.com", "brazzers.com", "bangbros.com",
+    "realitykings.com", "mofos.com",
+    "onlyfans.com", "fansly.com", "fanvue.com", "manyvids.com",
+    "chaturbate.com", "stripchat.com", "stripchat.global",
+    "livejasmin.com", "jasmin.com", "bongacams.com", "cam4.com",
+    "camwhores.tv", "myfreecams.com", "camsoda.com", "xlovecam.com",
+    "streamate.com", "camster.com",
+    "hentaihaven.xxx", "nhentai.net", "nhentai.to", "hanime.tv",
+    "hentai.tv", "fakku.net", "e-hentai.org", "exhentai.org",
+    "rule34.xxx", "rule34video.com", "gelbooru.com", "sankakucomplex.com",
+    "javhd.com", "javbus.com", "javdb.com", "javlibrary.com",
+    "missav.com", "missav.ws", "jable.tv", "supjav.com", "javmost.com",
+    "beeg.com", "eporner.com", "hqporner.com", "txxx.com", "porn.com",
+    "sex.com", "pornone.com", "pornhat.com", "pornhd.com", "porn300.com",
+    "drtuber.com", "hclips.com", "tnaflix.com", "pornoxo.com",
+    "xbabe.com", "sexvid.xxx", "sexvid.pro", "indohot.com",
+    "bokep.com", "bokepindo.com", "bokepbarat.com",
+)
+ADULT_TLDS = {"xxx", "porn", "sex", "adult"}
+ADULT_TOKENS = {
+    "porn", "porno", "xxx", "sex", "sexy", "nude", "nudes", "naked",
+    "hentai", "bokep", "bokepindo", "bokepbarat", "colmek", "ngentot",
+    "xvideos", "xnxx", "xhamster", "pornhub", "onlyfans", "chaturbate",
+    "stripchat", "livejasmin", "bongacams", "brazzers", "bangbros",
+    "spankbang", "redtube", "youporn", "eporner", "hqporner", "beeg",
+    "txxx", "missav", "jable", "nhentai", "rule34", "ehentai",
+    "exhentai", "cam4", "camwhores", "myfreecams", "fanvue", "fansly",
+    "manyvids", "javhd", "javbus", "javdb", "javlibrary", "supjav",
+    "javmost", "pornone", "pornhat", "pornhd", "porn300", "sexvid",
+    "sexvideo", "desiporn", "indohot", "18plus", "dewasa",
+}
+ADULT_KEYWORDS = (
+    "porn", "bokep", "hentai", "xvideos", "xnxx", "xhamster",
+    "onlyfans", "chaturbate", "stripchat", "livejasmin", "bongacams",
+    "brazzers", "bangbros", "spankbang", "redtube", "youporn",
+    "nhentai", "rule34", "eporner", "hqporner", "javhd", "javbus",
+    "javdb", "javlibrary", "missav", "supjav", "jable", "pornhub",
+    "phncdn", "xhcdn", "redtubefiles", "xnxx-cdn", "xvideos-cdn",
+    "dewasa", "colmek", "ngentot", "indohot",
+)
 
 MULTI_TLDS = {
     "co.id", "net.id", "or.id", "ac.id", "go.id", "web.id", "my.id",
@@ -309,6 +361,129 @@ def service_from_domain(host: str):
     return None
 
 
+def is_adult_host(host: str) -> bool:
+    h = host.rstrip(".").lower()
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        pass
+    for suf in ADULT_SUFFIXES:
+        if h == suf or h.endswith("." + suf):
+            return True
+    parts = h.split(".")
+    if parts and parts[-1] in ADULT_TLDS:
+        return True
+    for part in parts:
+        for tok in re.split(r"[-_0-9]+", part):
+            if tok in ADULT_TOKENS:
+                return True
+    return any(kw in h for kw in ADULT_KEYWORDS)
+
+
+def _google_display(h: str) -> str:
+    if any(h.endswith(s) for s in (
+        "googlevideo.com", "ytimg.com", "ggpht.com", "gstatic.com",
+        "googleusercontent.com", "gvt1.com", "gvt2.com",
+    )):
+        return base_domain(h)
+    if len(h) > 50:
+        return base_domain(h)
+    return h
+
+
+def _is_youtube_host(h: str) -> bool:
+    return any(
+        h == suf or h.endswith("." + suf)
+        for suf in (
+            "youtube.com", "youtu.be", "ytimg.com", "googlevideo.com",
+            "youtube-nocookie.com", "yt.be", "youtubei.googleapis.com",
+            "ytstatic.com",
+        )
+    )
+
+
+def _google_service(h: str):
+    """Detail layanan Google/YouTube berdasarkan host lengkap."""
+    # YouTube dulu (sebelum googleapis/google.com)
+    if h.startswith("music.youtube.") or h == "music.youtube.com":
+        return "YouTube Music", _google_display(h)
+    if h.startswith("studio.youtube.") or h == "studio.youtube.com":
+        return "YouTube Studio", _google_display(h)
+    if _is_youtube_host(h):
+        return "YouTube", _google_display(h)
+
+    if h == "gmail.com" or h.endswith(".gmail.com") or h.startswith("mail.google."):
+        return "Gmail", _google_display(h)
+    if (h.startswith("accounts.google.") or h.startswith("myaccount.google.")
+            or h.startswith("login.google.") or h.startswith("signin.google.")):
+        return "Google Login", _google_display(h)
+    rules = [
+        ("Google Drive", ("drive.google.", "drive.usercontent.google.")),
+        ("Google Docs", ("docs.google.", "sheets.google.", "slides.google.",
+                         "forms.google.")),
+        ("Google Photos", ("photos.google.",)),
+        ("Google Maps", ("maps.google.", "maps.googleapis.")),
+        ("Google Play", ("play.google.",)),
+        ("Google Translate", ("translate.google.", "translate.googleapis.")),
+        ("Google Meet", ("meet.google.",)),
+        ("Google Chat", ("chat.google.",)),
+        ("Google Calendar", ("calendar.google.",)),
+        ("Google Classroom", ("classroom.google.",)),
+        ("Google Contacts", ("contacts.google.",)),
+        ("Google Lens", ("lens.google.",)),
+        ("Google News", ("news.google.",)),
+        ("Google Gemini", ("gemini.google.", "aistudio.google.",
+                           "generativelanguage.googleapis.")),
+        ("Google Keep", ("keep.google.",)),
+    ]
+    for label, prefixes in rules:
+        if any(h.startswith(p) for p in prefixes):
+            return label, _google_display(h)
+
+    if h.startswith("mtalk.google."):
+        return "Google (Push)", _google_display(h)
+    if (h.startswith("www.google.") or re.match(r"^google\.[a-z.]+$", h)):
+        return "Google Search", _google_display(h)
+    if any(h.endswith(s) for s in (
+        "googleadservices.com", "doubleclick.net", "googlesyndication.com",
+        "googleadservices.co.id",
+    )):
+        return "Google Ads", _google_display(h)
+    if h.endswith("gstatic.com"):
+        return "Google Static/CDN", _google_display(h)
+    if h.endswith("googleapis.com"):
+        return "Google API", _google_display(h)
+    if any(h.endswith(s) for s in (
+        "googleusercontent.com", "ggpht.com", "gvt1.com", "gvt2.com",
+    )):
+        return "Google CDN", _google_display(h)
+
+    google_suffixes = (
+        "google.com", "google.co.id", "google.net", "google.org",
+        "g.co", "goo.gl", "android.com", "withgoogle.com",
+        "googleadservices.com", "googlesyndication.com", "doubleclick.net",
+        "googleusercontent.com", "gstatic.com", "googleapis.com",
+        "googlevideo.com", "youtube.com", "youtu.be", "ytimg.com",
+    )
+    if any(h == s or h.endswith("." + s) for s in google_suffixes):
+        return "Google Service", _google_display(h)
+    return None
+
+
+def classify_domain(host: str):
+    h = host.rstrip(".").lower()
+    if is_adult_host(h):
+        return "18+ (Dewasa)", base_domain(h)
+    g = _google_service(h)
+    if g:
+        return g
+    svc = service_from_domain(h) or "Lainnya"
+    return svc, base_domain(h)
+
+
 def service_from_ip(ip):
     for nets, label in STATIC_IP_RULES:
         for net in nets:
@@ -411,15 +586,15 @@ def classify(host: str, port: int, ip_labels):
             svc = service_from_ip(ip) or ip_labels.get(str(ip))
             if svc is None:
                 svc = "Lainnya"
-            if svc in ("Google/YouTube", "Google") and port == 5228:
+            if svc.startswith("Google") and port == 5228:
                 svc = "Google (Push)"
         display = f"{host}:{port}" if port else host
         return svc, display
 
-    svc = service_from_domain(host) or "Lainnya"
-    if svc in ("Google/YouTube", "Google") and port == 5228:
+    svc, disp = classify_domain(host)
+    if port == 5228 and svc.startswith("Google"):
         svc = "Google (Push)"
-    return svc, base_domain(host)
+    return svc, disp
 
 
 def main():
@@ -558,7 +733,10 @@ def main():
     for (user, ip) in sorted(by_ip):
         items = sorted(
             by_ip[(user, ip)],
-            key=lambda it: (-int(it[2]["key"] or 0), -it[2]["count"], it[0], it[1]),
+            key=lambda it: (
+                0 if it[0] == "18+ (Dewasa)" else 1,
+                -int(it[2]["key"] or 0), -it[2]["count"], it[0], it[1],
+            ),
         )
         for svc, host, d in items[:max(0, args.max_detail)]:
             out_lines.append("\t".join([
