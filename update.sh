@@ -34,6 +34,9 @@ res1() {
     unzip menu.zip
     chmod +x menu/*
     mv menu/* /usr/local/sbin
+    if [ -x /usr/local/sbin/kyt-akses-sniff ]; then
+        /usr/local/sbin/kyt-akses-sniff /etc/xray/config.json >/dev/null 2>&1 || true
+    fi
     if [ -x /usr/local/sbin/trial-install.sh ]; then
         bash /usr/local/sbin/trial-install.sh
     fi
