@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Auto-delete akun VPN yang sudah expired dan tidak direnew selama N hari.
+
+Default N = 30 hari setelah tanggal expired.
+Cakupan:
+  - Xray : vmess, vless, trojan, shadowsocks
+  - SSH  : akun di /etc/passwd (uid>=1000) yang punya tanggal expired di /etc/shadow
+  - L2TP : akun di /etc/l2tp/.l2tp.db
+
+Akun yang masih aktif atau expired < 30 hari dibiarkan tetap ada (bisa direnew).
+Dijalankan dari cron harian setelah xp (lihat /etc/cron.d/xp_all).
+
+Opsi:
+  --days N        masa tenggang setelah expired (default 30)
+  --dry-run       hanya tampilkan calon akun yang akan dihapus
+  --only-user U   hanya proses username tertentu (untuk pengujian)
+  --no-restart    jangan restart xray
+"""
+import argparse
+import datetime
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+CFG = Path(os.environ.get("KYT_XRAY_CONFIG", "/etc/xray/config.json"))
+STATE = Path(os.environ.get("KYT_STATE_DIR", "/etc/kyt/expired"))
+HELPER = Path(os.environ.get("KYT_ACCOUNT_STATE", "/usr/local/sbin/kyt-account-state"))
+LOG = Path(os.environ.get(
+    "KYT_AUTODELETE_LOG",
+    os.environ.get("KYT_EXPIRED_LOG", "/var/log/kyt-expired.log"),
+))
+SHADOW = Path(os.environ.get("KYT_SHADOW", "/etc/shadow"))
+PASSWD = Path(os.environ.get("KYT_PASSWD", "/etc/passwd"))
+SSH_DB = Path(os.environ.get("KYT_SSH_DB", "/etc/ssh/.ssh.db"))
+L2TP_DB = Path(os.environ.get("KYT_L2TP_DB", "/etc/l2tp/.l2tp.db"))
+CHAP = Path(os.environ.get("KYT_CHAP_SECRETS", "/etc/ppp/chap-secrets"))
+IPSEC = Path(os.environ.get("KYT_IPSEC_SECRETS", "/etc/ipsec.secrets"))
+HTML_DIR = Path(os.environ.get("KYT_HTML_DIR", "/var/www/html"))
+LIMIT_ROOT = Path(os.environ.get("KYT_LIMIT_ROOT", "/etc/limit"))
+KYT_LIMIT_ROOT = Path(os.environ.get("KYT_KYT_LIMIT_ROOT", "/etc/kyt/limit"))
+DB_ROOT = Path(os.environ.get("KYT_DB_ROOT", "/etc"))
+JEDA_STATE = Path(os.environ.get("KYT_JEDA_STATE", "/etc/kyt/jeda-mullog"))
+
+MARKER_PROTO = {"###": "vmess", "#&": "vless", "#!": "trojan", "#!#": "ss"}
+MARKER_RE = re.compile(
+    r"^\s*(#!#|###|#&|#!)\s+(\S+)\s+(\d{4}-\d{2}-\d{2})"
+)
+DIR_NAME = {
+    "vmess": "vmess",
+    "vless": "vless",
+    "trojan": "trojan",
+    "ss": "shadowsocks",
+}
+
+
+def log(msg: str) -> None:
+    line = "%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+    print(line)
+
+
+def unlink_quiet(path: Path) -> None:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            import shutil
+            shutil.rmtree(path, ignore_errors=True)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def cleanup_xray_files(proto: str, user: str) -> None:
+    d = DIR_NAME[proto]
+    paths = [
+        Path("/etc") / d / user,
+        LIMIT_ROOT / d / user,
+        LIMIT_ROOT / d / "quota" / user,
+        KYT_LIMIT_ROOT / d / "ip" / user,
+        HTML_DIR / f"{proto}-{user}.txt",
+        JEDA_STATE / "state" / f"xray-{d}-{user}.json",
+        JEDA_STATE / "restored" / f"xray-{d}-{user}",
+    ]
+    if proto == "ss":
+        paths += [
+            HTML_DIR / f"sodosokws-{user}.txt",
+            HTML_DIR / f"sodosokgrpc-{user}.txt",
+        ]
+    for p in paths:
+        unlink_quiet(p)
+
+
+def cleanup_ssh_files(user: str) -> None:
+    for p in (
+        Path("/etc/ssh") / user,
+        LIMIT_ROOT / "ssh" / user,
+        LIMIT_ROOT / "ssh" / f"{user}.lock",
+        KYT_LIMIT_ROOT / "ssh" / "ip" / user,
+        HTML_DIR / f"ssh-{user}.txt",
+        JEDA_STATE / "state" / f"ssh-{user}.json",
+        JEDA_STATE / "restored" / f"ssh-{user}",
+    ):
+        unlink_quiet(p)
+
+
+def load_xray_entries():
+    """Kumpulkan (proto, user) -> tanggal expired paling akhir di config."""
+    out = {}
+    try:
+        with open(CFG, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                m = MARKER_RE.match(line)
+                if not m:
+                    continue
+                proto = MARKER_PROTO.get(m.group(1))
+                user = m.group(2)
+                try:
+                    exp = datetime.date.fromisoformat(m.group(3))
+                except ValueError:
+                    continue
+                key = (proto, user)
+                if key not in out or exp > out[key]:
+                    out[key] = exp
+    except OSError:
+        return {}
+    return out
+
+
+def delete_xray(proto: str, user: str, exp: datetime.date, args) -> bool:
+    age = (args.today - exp).days
+    if args.only_user and user != args.only_user:
+        return False
+    if age < args.days:
+        return False
+    if args.dry_run:
+        log("auto-delete [DRY-RUN] %s/%s expired=%s (%d hari, >=%d)"
+            % (proto, user, exp.isoformat(), age, args.days))
+        return False
+    env = os.environ.copy()
+    env["KYT_XRAY_CONFIG"] = str(CFG)
+    env["KYT_STATE_DIR"] = str(STATE)
+    env["KYT_DB_ROOT"] = str(DB_ROOT)
+    env["KYT_EXPIRED_LOG"] = str(LOG)
+    try:
+        res = subprocess.run(
+            [str(HELPER), "delete", proto, user],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=120,
+        )
+        out = (res.stdout or b"").decode("utf-8", "ignore").strip()
+        if res.returncode not in (0, 3):
+            log("auto-delete GAGAL %s/%s rc=%s: %s"
+                % (proto, user, res.returncode, out[-300:]))
+            return False
+    except Exception as exc:  # noqa: BLE001
+        log("auto-delete GAGAL %s/%s: %s" % (proto, user, exc))
+        return False
+    cleanup_xray_files(proto, user)
+    log("auto-delete %s/%s expired=%s (%d hari) DIHAPUS"
+        % (proto, user, exp.isoformat(), age))
+    return True
+
+
+def load_passwd_uids():
+    users = {}
+    try:
+        with open(PASSWD, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) < 3:
+                    continue
+                try:
+                    uid = int(parts[2])
+                except ValueError:
+                    continue
+                if uid >= 1000 and uid != 65534:
+                    users[parts[0]] = uid
+    except OSError:
+        pass
+    return users
+
+
+def load_shadow_expiry():
+    out = {}
+    try:
+        with open(SHADOW, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(":")
+                if len(parts) < 8:
+                    continue
+                raw = parts[7].strip()
+                if not raw or not raw.isdigit():
+                    continue
+                day = int(raw)
+                if day <= 0:
+                    continue
+                out[parts[0]] = datetime.date(1970, 1, 1) + datetime.timedelta(days=day)
+    except OSError:
+        pass
+    return out
+
+
+def remove_line_from_file(path: Path, predicate) -> int:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return 0
+    keep = [l for l in lines if not predicate(l)]
+    removed = len(lines) - len(keep)
+    if removed:
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(keep) + ("\n" if keep else ""))
+        except OSError:
+            return 0
+    return removed
+
+
+def delete_ssh(user: str, exp: datetime.date, args) -> bool:
+    age = (args.today - exp).days
+    if args.only_user and user != args.only_user:
+        return False
+    if age < args.days:
+        return False
+    if args.dry_run:
+        log("auto-delete [DRY-RUN] ssh/%s expired=%s (%d hari, >=%d)"
+            % (user, exp.isoformat(), age, args.days))
+        return False
+    # hapus dari database menu
+    remove_line_from_file(
+        SSH_DB,
+        lambda l: bool(re.match(r"^#ssh#\s+" + re.escape(user) + r"(?:\s|$)", l)),
+    )
+    cleanup_ssh_files(user)
+    try:
+        res = subprocess.run(
+            ["userdel", user],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+        if res.returncode != 0:
+            log("auto-delete ssh/%s: userdel gagal rc=%s (%s)"
+                % (user, res.returncode,
+                   (res.stdout or b"").decode("utf-8", "ignore").strip()[-200:]))
+    except Exception as exc:  # noqa: BLE001
+        log("auto-delete ssh/%s: userdel error: %s" % (user, exc))
+    log("auto-delete ssh/%s expired=%s (%d hari) DIHAPUS"
+        % (user, exp.isoformat(), age))
+    return True
+
+
+def cleanup_stale_ssh_db(args, existing_users) -> None:
+    """Bersihkan baris .ssh.db untuk user yang sudah tidak ada dan sudah basi."""
+    try:
+        with open(SSH_DB, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return
+    keep = []
+    changed = False
+    for line in lines:
+        m = re.match(r"^#ssh#\s+(\S+)\s+", line)
+        if m and m.group(1) not in existing_users:
+            dm = re.search(r"(\d{1,2} [A-Za-z]{3},?\s+\d{4})", line)
+            old = False
+            if dm:
+                for fmt in ("%d %b %Y", "%d %b, %Y"):
+                    try:
+                        d = datetime.datetime.strptime(dm.group(1), fmt).date()
+                        old = (args.today - d).days >= args.days
+                        break
+                    except ValueError:
+                        continue
+            if old:
+                changed = True
+                continue
+        keep.append(line)
+    if changed:
+        if args.dry_run:
+            log("auto-delete [DRY-RUN] db SSH usang akan dibersihkan")
+        else:
+            try:
+                with open(SSH_DB, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(keep) + ("\n" if keep else ""))
+                log("auto-delete db SSH usang dibersihkan")
+            except OSError:
+                pass
+
+
+def process_ssh(args) -> int:
+    users = load_passwd_uids()
+    expiry = load_shadow_expiry()
+    if not args.only_user:
+        cleanup_stale_ssh_db(args, set(users))
+    deleted = 0
+    for user, exp in sorted(expiry.items()):
+        if user not in users:
+            continue
+        if delete_ssh(user, exp, args):
+            deleted += 1
+    return deleted
+
+
+def process_l2tp(args) -> int:
+    removed = 0
+    try:
+        with open(L2TP_DB, "r", encoding="utf-8", errors="ignore") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return 0
+    keep = []
+    for line in lines:
+        m = re.match(r"^###\s+(\S+)\s+(\d{4}-\d{2}-\d{2})(?:\s+(\S+))?", line)
+        if not m:
+            keep.append(line)
+            continue
+        user, exp_s = m.group(1), m.group(2)
+        try:
+            exp = datetime.date.fromisoformat(exp_s)
+        except ValueError:
+            keep.append(line)
+            continue
+        age = (args.today - exp).days
+        if args.only_user and user != args.only_user:
+            keep.append(line)
+            continue
+        if age < args.days:
+            keep.append(line)
+            continue
+        if args.dry_run:
+            log("auto-delete [DRY-RUN] l2tp/%s expired=%s (%d hari, >=%d)"
+                % (user, exp_s, age, args.days))
+            keep.append(line)
+            continue
+        removed += 1
+        log("auto-delete l2tp/%s expired=%s (%d hari) DIHAPUS"
+            % (user, exp_s, age))
+    if removed and not args.dry_run:
+        try:
+            with open(L2TP_DB, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(keep) + ("\n" if keep else ""))
+        except OSError:
+            pass
+        # bersihkan file pendukung berdasarkan daftar user yang dihapus
+        deleted_users = []
+        for line in lines:
+            m = re.match(r"^###\s+(\S+)\s+(\d{4}-\d{2}-\d{2})", line)
+            if not m:
+                continue
+            if args.only_user and m.group(1) != args.only_user:
+                continue
+            try:
+                exp = datetime.date.fromisoformat(m.group(2))
+            except ValueError:
+                continue
+            if (args.today - exp).days >= args.days:
+                deleted_users.append(m.group(1))
+        for user in set(deleted_users):
+            remove_line_from_file(
+                CHAP,
+                lambda l, u=user: bool(re.match(r"^" + re.escape(u) + r"\s", l)),
+            )
+            remove_line_from_file(
+                IPSEC,
+                lambda l, u=user: bool(re.match(
+                    r"^" + re.escape(u) + r"\s*:.*EAP", l)),
+            )
+            unlink_quiet(HTML_DIR / f"l2tp-{user}.txt")
+    return removed
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--only-user", default="")
+    ap.add_argument("--no-restart", action="store_true")
+    ap.add_argument("--today", default="", help="YYYY-MM-DD (untuk pengujian)")
+    args = ap.parse_args(argv)
+    args.days = max(1, int(args.days))
+    if args.today:
+        args.today = datetime.date.fromisoformat(args.today)
+    else:
+        args.today = datetime.date.today()
+    if args.no_restart:
+        os.environ["KYT_NO_RESTART"] = "1"
+
+    xray_changed = False
+    for (proto, user), exp in sorted(load_xray_entries().items()):
+        if delete_xray(proto, user, exp, args):
+            xray_changed = True
+    if xray_changed and not args.dry_run and os.environ.get("KYT_NO_RESTART") != "1":
+        try:
+            subprocess.run(["systemctl", "restart", "xray"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=60)
+            log("auto-delete: xray direstart")
+        except Exception as exc:  # noqa: BLE001
+            log("auto-delete: gagal restart xray: %s" % exc)
+
+    ssh_deleted = process_ssh(args)
+    l2tp_deleted = process_l2tp(args)
+
+    log("auto-delete selesai: xray=%s ssh=%s l2tp=%s (grace=%d hari, dry_run=%s)"
+        % ("ya" if xray_changed else "tidak", ssh_deleted, l2tp_deleted,
+           args.days, "ya" if args.dry_run else "tidak"))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write("error: %s\n" % exc)
+        sys.exit(1)

@@ -63,6 +63,14 @@ mv -f menu/* /usr/local/sbin/ 2>/dev/null
 if [ -x /usr/local/sbin/kyt-akses-sniff ]; then
     /usr/local/sbin/kyt-akses-sniff /etc/xray/config.json >/dev/null 2>&1 || true
 fi
+if [ ! -f /etc/cron.d/xp_all ]; then
+    printf 'SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin\n2 0 * * * root /usr/local/sbin/xp\n' > /etc/cron.d/xp_all
+fi
+if ! grep -q 'kyt-auto-delete' /etc/cron.d/xp_all 2>/dev/null; then
+    printf '7 0 * * * root /usr/local/sbin/kyt-auto-delete\n' >> /etc/cron.d/xp_all
+fi
+chmod 644 /etc/cron.d/xp_all 2>/dev/null || true
+systemctl reload cron >/dev/null 2>&1 || service cron restart >/dev/null 2>&1 || true
 if [ -x /usr/local/sbin/trial-install.sh ]; then
     bash /usr/local/sbin/trial-install.sh
 fi

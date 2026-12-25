@@ -1229,6 +1229,7 @@ cat >/etc/cron.d/xp_all <<-END
 		SHELL=/bin/sh
 		PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 		2 0 * * * root /usr/local/sbin/xp
+		7 0 * * * root /usr/local/sbin/kyt-auto-delete
 	END
 	cat >/etc/cron.d/logclean <<-END
 		SHELL=/bin/sh
